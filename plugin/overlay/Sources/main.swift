@@ -118,8 +118,10 @@ let folder: URL = {
     return caches.appendingPathComponent("pixlens/overlay")
 }()
 
+let debugging = ProcessInfo.processInfo.environment["PIXLENS_OVERLAY_DEBUG"] != nil
+
 func log(_ text: String) {
-    guard ProcessInfo.processInfo.environment["PIXLENS_OVERLAY_DEBUG"] != nil else { return }
+    guard debugging else { return }
     let line = "\(Date()) \(text)\n"
     let url = folder.appendingPathComponent("overlay.log")
     if let handle = try? FileHandle(forWritingTo: url) {
@@ -590,6 +592,23 @@ final class Overlay: NSObject, NSApplicationDelegate {
         return entry
     }
 
+    var passStats = (count: 0, total: 0.0, worst: 0.0, since: Date())
+
+    /// With PIXLENS_OVERLAY_DEBUG set: every two seconds, how many passes ran
+    /// and how long they took, to tell a slow pass from a late picture.
+    func recordPass(since start: Date) {
+        guard debugging else { return }
+        let ms = Date().timeIntervalSince(start) * 1000
+        passStats.count += 1
+        passStats.total += ms
+        passStats.worst = max(passStats.worst, ms)
+        guard Date().timeIntervalSince(passStats.since) >= 2 else { return }
+        log(String(format: "passes=%d avg=%.1fms worst=%.1fms shown=%d", passStats.count,
+                   passStats.total / Double(passStats.count), passStats.worst,
+                   panels.values.filter(\.isVisible).count))
+        passStats = (0, 0, 0, Date())
+    }
+
     /// Lays the pictures over every Terminal window on screen, frontmost or
     /// not. The pictures float, so raising Terminal never hides them for a
     /// moment; instead each one is cut where other windows cover its own.
@@ -602,7 +621,9 @@ final class Overlay: NSObject, NSApplicationDelegate {
         }
         // The drag moves the pictures itself until the button comes up.
         if dragging != nil { return }
-        lastPass = Date()
+        let started = Date()
+        lastPass = started
+        defer { recordPass(since: started) }
         observe(terminal.processIdentifier)
         let screen = onScreen()
         let element = AXUIElementCreateApplication(terminal.processIdentifier)
