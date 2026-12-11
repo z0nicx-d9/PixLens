@@ -29,6 +29,57 @@ let burstStep = 0.005
 let burstFor = 0.12
 /// How far down from a window's top a press counts as on its title bar.
 let titleBarHeight: CGFloat = 32
+/// Decoded pictures kept for reuse, and hidden panels kept ready. Beyond
+/// these, the least recently used go: every picture ever shown stays in
+/// memory otherwise, and a long session grows to gigabytes. The picture
+/// cache is as large as the panel cap, so a panel rebuilt after a scroll
+/// finds its picture and does not decode inside a pass.
+let maxCachedImages = 24
+let maxPanels = 24
+/// How long a panel whose tag is gone stays before it is torn down.
+let evictAfter = 30.0
+/// A picture is decoded this much larger than its box needs, so a small
+/// resize of the window does not decode it again.
+let decodeHeadroom = 1.25
+
+/// A picture as decoded for the screen: `pixels` is its longer side, or
+/// `Int.max` when it is the whole file and cannot grow.
+struct Loaded {
+    let image: NSImage
+    let pixels: Int
+}
+
+/// Decodes the file at `path` no larger than `pixels` on its longer side,
+/// straight from the file, so a big picture is never held at full size.
+/// Files that are already small, and animated ones, are loaded whole.
+func loadImage(_ path: String, longSide pixels: Int) -> Loaded? {
+    func whole() -> Loaded? {
+        NSImage(contentsOfFile: path).map { Loaded(image: $0, pixels: Int.max) }
+    }
+    let url = URL(fileURLWithPath: path) as CFURL
+    guard let source = CGImageSourceCreateWithURL(url, [kCGImageSourceShouldCache: false] as CFDictionary),
+          CGImageSourceGetCount(source) == 1,
+          let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+          let width = props[kCGImagePropertyPixelWidth] as? Int,
+          let height = props[kCGImagePropertyPixelHeight] as? Int,
+          max(width, height) > pixels
+    else { return whole() }
+    let options: [CFString: Any] = [
+        kCGImageSourceCreateThumbnailFromImageAlways: true,
+        kCGImageSourceCreateThumbnailWithTransform: true,
+        kCGImageSourceShouldCacheImmediately: true,
+        kCGImageSourceThumbnailMaxPixelSize: pixels,
+    ]
+    guard let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return whole() }
+    let image = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+    return Loaded(image: image, pixels: max(cg.width, cg.height))
+}
+
+/// The longer side, in device pixels, a box of this size needs.
+func pixelsNeeded(_ size: CGSize) -> Int {
+    let scale = NSScreen.screens.map(\.backingScaleFactor).max() ?? 2
+    return Int((max(size.width, size.height) * scale).rounded(.up))
+}
 
 /// What `pixlens render --overlay` records for an id.
 struct Entry: Decodable {
@@ -336,7 +387,13 @@ func appKitFrame(_ rect: CGRect) -> CGRect {
 final class Overlay: NSObject, NSApplicationDelegate {
     var panels: [String: NSPanel] = [:]
     var entries: [String: Entry] = [:]
-    var images: [String: NSImage] = [:]
+    /// Decoded pictures by id, least recently used first in `imageOrder`.
+    var images: [String: Loaded] = [:]
+    var imageOrder: [String] = []
+    /// The longer side, in pixels, each panel's picture was decoded at.
+    var panelPixels: [String: Int] = [:]
+    /// When each panel's tag was last on screen.
+    var lastSeen: [String: Date] = [:]
     /// Each Terminal window's text areas, found once: walking the tree is
     /// the dearest part of a pass.
     var areas: [AXUIElement: [AXUIElement]] = [:]
@@ -589,7 +646,11 @@ final class Overlay: NSObject, NSApplicationDelegate {
                 missingSince[key] = nil
             }
         }
-        for (key, place) in wanted { show(key, place.spot, covers: place.covers) }
+        for (key, place) in wanted {
+            show(key, place.spot, covers: place.covers)
+            if panels[key] != nil { lastSeen[key] = now }
+        }
+        evictIdle(now, keeping: wanted.keys)
         CATransaction.commit()
         // A picture may have moved under a still pointer.
         hover()
@@ -706,9 +767,20 @@ final class Overlay: NSObject, NSApplicationDelegate {
     /// front of its Terminal window) lie over it; hidden when covered whole.
     func show(_ key: String, _ spot: Spot, covers: [CGRect]) {
         guard let entry = entries[spot.id] else { return }
-        let panel = panels[key] ?? makePanel(key, entry)
-        guard let panel, let view = panel.contentView else { return }
         let target = appKitFrame(spot.frame)
+        let need = pixelsNeeded(target.size)
+        let panel = panels[key] ?? makePanel(key, entry, pixels: need)
+        guard let panel, let view = panel.contentView else { return }
+        // A box that grew past what its picture was decoded at gets a new decode.
+        if let imageView = view as? NSImageView, (panelPixels[key] ?? 0) < need {
+            if let loaded = cachedImage(spot.id, entry.path, pixels: need) {
+                imageView.image = loaded.image
+                panelPixels[key] = loaded.pixels
+            } else {
+                // The file is gone: keep what shows, and do not retry every pass.
+                panelPixels[key] = Int.max
+            }
+        }
         if panel.frame != target { panel.setFrame(target, display: false, animate: false) }
 
         // What lies outside the rows on screen is cut away like a cover.
@@ -758,15 +830,61 @@ final class Overlay: NSObject, NSApplicationDelegate {
         return path
     }
 
-    func makePanel(_ key: String, _ entry: Entry) -> NSPanel? {
+    /// The decoded picture for `id` at least `pixels` big, from the cache
+    /// when it is there; the cache keeps the `maxCachedImages` last used.
+    func cachedImage(_ id: String, _ path: String, pixels: Int) -> Loaded? {
+        let loaded: Loaded
+        if let hit = images[id], hit.pixels >= pixels {
+            loaded = hit
+        } else {
+            let want = Int((Double(pixels) * decodeHeadroom).rounded(.up))
+            guard let fresh = loadImage(path, longSide: want) else { return nil }
+            loaded = fresh
+            images[id] = fresh
+        }
+        imageOrder.removeAll { $0 == id }
+        imageOrder.append(id)
+        while imageOrder.count > maxCachedImages { images[imageOrder.removeFirst()] = nil }
+        return loaded
+    }
+
+    /// Tears a panel down for good, so its picture can be freed.
+    func removePanel(_ key: String) {
+        panels[key]?.orderOut(nil)
+        panels[key]?.contentView = nil
+        panels[key] = nil
+        placed[key] = nil
+        missingSince[key] = nil
+        lastSeen[key] = nil
+        panelPixels[key] = nil
+    }
+
+    /// Frees panels whose tag has been gone for `evictAfter`, and the
+    /// longest unseen hidden ones past `maxPanels`.
+    /// Panels in `keeping` are still on screen, only hidden by a cover: they stay.
+    func evictIdle(_ now: Date, keeping: Dictionary<String, (spot: Spot, covers: [CGRect])>.Keys) {
+        let hidden = panels.filter { !$0.value.isVisible && !keeping.contains($0.key) }.keys
+            .sorted { (lastSeen[$0] ?? now) < (lastSeen[$1] ?? now) }
+        var count = panels.count
+        for key in hidden {
+            let idle = now.timeIntervalSince(lastSeen[key] ?? now)
+            if idle >= evictAfter || count > maxPanels {
+                removePanel(key)
+                count -= 1
+            }
+        }
+    }
+
+    func makePanel(_ key: String, _ entry: Entry, pixels: Int) -> NSPanel? {
         // By the picture's id, not its path: a file drawn again after it
         // changed gets a new id, and must not show the old picture.
         let id = String(key.split(separator: "-").last ?? Substring(key))
-        guard let image = images[id] ?? NSImage(contentsOfFile: entry.path) else {
+        guard let loaded = cachedImage(id, entry.path, pixels: pixels) else {
             log("cannot load \(entry.path)")
             return nil
         }
-        images[id] = image
+        let image = loaded.image
+        panelPixels[key] = loaded.pixels
         let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
                             backing: .buffered, defer: true)
         // Clear, so the parts a mask cuts away show what lies beneath.
